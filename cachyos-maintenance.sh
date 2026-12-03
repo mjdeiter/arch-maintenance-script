@@ -1,6 +1,6 @@
 #!/bin/bash
 # archOS / CachyOS System Cleanup and Update Script - ENTERPRISE EDITION
-# Version: 4.3.0
+# Version: 4.3.1
 #
 # Optimizations & Fixes:
 #   - Added command-line argument support
@@ -238,7 +238,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 # CONSTANTS & CONFIGURATION
 #######################################
 readonly SCRIPT_NAME="archOS Cleanup"
-readonly SCRIPT_VERSION="4.3.0"
+readonly SCRIPT_VERSION="4.3.1"
 
 readonly DATA_DIR="/var/lib/archos-cleanup"
 readonly SNAPSHOT_DIR="${DATA_DIR}/snapshots"
@@ -2075,6 +2075,11 @@ main() {
   info "Auto-log: $AUTO_LOG_FILE"
   $DRY_RUN    && warn "DRY RUN MODE — No changes will be made"
   $INTERACTIVE && info "Interactive mode enabled"
+  # v4.3.1: --interactive installs/enables the post-boot restore unit up front (idempotent), so it is
+  # in place before any reboot is offered, not only inside shutdown_for_reboot().
+  if $INTERACTIVE; then
+    ensure_restore_unit || warn "Could not install the post-boot restore unit - a reboot from this run will be refused until it can be"
+  fi
   $ENABLE_BACKUPS || warn "Backups disabled"
   debug "Log level: $LOG_LEVEL"
 

@@ -4,6 +4,14 @@ All notable changes to cachyos-maintenance.sh are documented here.
 
 ---
 
+## [4.3.1] — install the restore unit on any --interactive run
+
+### Changed
+- `--interactive` now installs and enables `archos-restore-containers.service` at
+  startup (idempotent) instead of only inside `shutdown_for_reboot()`, so the unit
+  is in place before a reboot is ever offered. Non-interactive and `--dry-run`
+  runs are unchanged (dry-run only logs what it would do).
+
 ## [4.3.0] — reboot prep rewrite, Alexa check fix, .pacnew check
 
 ### Changed
