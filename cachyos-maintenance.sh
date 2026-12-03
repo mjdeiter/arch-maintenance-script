@@ -1,6 +1,6 @@
 #!/bin/bash
 # archOS / CachyOS System Cleanup and Update Script - ENTERPRISE EDITION
-# Version: 4.2.17
+# Version: 4.3.0
 #
 # Optimizations & Fixes:
 #   - Added command-line argument support
@@ -11,10 +11,103 @@
 #   - Clean Btrfs pre/post snapshot hooks with pruning
 #   - Defensive defaults, strict error handling, cron-safe output
 #   - Optional file logging (--log-file)
-#   - Docker Compose stack detection and graceful shutdown before reboot
+#   - Container + VM graceful shutdown before reboot, containers restored after boot
 #   - Kernel mismatch / reboot detection
 #   - Optional interactive reboot prompt (--interactive)
 #   - Broken shared library scan with timed interactive prompt (--skip-broken-links)
+#
+# v4.3.0 (reboot prep rewrite, Alexa check fix, .pacnew check):
+# - The --interactive reboot path no longer runs `docker compose down`. That
+#   removed the containers, so nothing came back after the reboot. It now
+#   (shutdown_for_reboot) records the running containers, `docker stop`s them
+#   (apps first, databases second), then shuts down the libvirt VMs, and a
+#   small systemd unit (archos-restore-containers.service, installed on first
+#   use) runs `--restore-containers` after boot to start the recorded list.
+#   Needed because docker has live-restore on and libvirt-guests is disabled:
+#   a plain reboot stops neither, and `docker stop`ped containers with an
+#   unless-stopped restart policy do not return by themselves.
+# - VMs: homeassistant and mailcow never honored the ACPI request (mailcow's
+#   Devuan guest has no acpid; neither VM has a guest agent channel), so each
+#   host reboot hard-killed them. vm_soft_shutdown() now asks the guest to stop
+#   itself over SSH (`ha host shutdown` / `poweroff`), `virsh shutdown` follows
+#   as a fallback, and a VM still running after VM_SHUTDOWN_TIMEOUT is destroyed.
+# - check_alexa_media_patch(): "HA unreachable" and "reapply_patch.sh missing"
+#   are now separate cases. Dec 3 2026: HA was fine; the Nov 26 HACS update to
+#   alexa_media 5.23.0 had replaced the integration folder (and the patch
+#   script inside it). The missing-script warning fires once per alexa_media
+#   version (state in DATA_DIR/alexa_media.version), then drops to INFO.
+# - check_pacnew(): lists unmerged .pacnew/.pacsave files under /etc.
+# - --ignore-pkg short flag is now -I: -i was matched by --interactive first,
+#   so the old -i|--ignore-pkg branch could never run via -i.
+#
+# v4.2.21 fix (reboot detection missed pkgrel-only kernel bumps):
+# - check_reboot_needed(): reduced the installed kernel to its first dash-field
+#   (pacman 7.3.6-3 -> "7.3.6") and substring-matched it against uname -r, so a
+#   pkgrel-only bump (running 7.3.6-1-cachyos, installed 7.3.6-3) compared
+#   "7.3.6" with "7.3.6" and logged "No reboot required" on Dec 3 2026 while the
+#   running kernel's /usr/lib/modules dir had already been removed. It now
+#   compares the full running release (uname -r) with the newest installed
+#   kernel of the same pkgbase, read from /usr/lib/modules/*/pkgbase (same
+#   method check_coral_dkms uses), and also flags a reboot outright when the
+#   running kernel's module dir no longer exists. The old substring check
+#   remains as a fallback only when no pkgbase dir can be found, and the
+#   comparison is skipped (with a debug note) if the running kernel belongs to
+#   a different kernel package than the one detected.
+# - handle_reboot(): the --interactive "Reboot now?" read now tolerates having
+#   no stdin/TTY (cron, nohup, remote exec). Previously EOF made read return
+#   non-zero and set -e could abort the run right after the kernel check; it
+#   now falls through to "Reboot skipped".
+#
+# v4.2.20 additions (Plasma / SonicDE version skew):
+# - Incident: the Oct 21 2026 -Syu pulled upstream Plasma 6.8.1 builds of
+#   powerdevil, plasma-vault, print-manager and milou onto a SonicDE base that
+#   is still Plasma 6.7.x. Those applets link libPlasma.so.8, which Sonic does
+#   not provide (it ships libPlasma.so.7), so they failed to load and showed up
+#   as "Unknown" entries in the system tray.
+# - check_plasma_sonic_skew(): pre-upgrade guard, called from update_system().
+#   Any pending plasma-group update whose version is on the same major but a
+#   higher minor than the installed sonic-workspace is added to IGNORE_PKGS for
+#   this run and logged. Override with --allow-plasma-skew.
+# - check_plasma_applets(): post-upgrade, read-only. ldd's every .so under
+#   /usr/lib/qt6/plugins/plasma and warns on unresolved libraries, naming the
+#   owning package. Catches this class of breakage whatever caused it.
+# - check_plasma_pins(): warns when an IgnorePkg pin on a plasma-group package
+#   is no longer needed because Sonic has caught up. Warn-only; it never edits
+#   /etc/pacman.conf.
+# - count_repo_updates(): no longer counts "[ignored]" lines from pacman -Qu, so
+#   pinned packages don't inflate "Repo updates applied: N / M available".
+#
+# v4.2.19 fix (noisy Btrfs warning):
+# - check_btrfs_health(): warned whenever metadata chunks were >80% full
+#   (90.25% on the Oct 21 run, 85.9% on Oct 24) even with ~660 GiB of the
+#   device unallocated. That percentage is measured against chunks that are
+#   already allocated, and Btrfs just allocates another one when it needs it;
+#   the real ENOSPC precursor is running out of UNALLOCATED space. The
+#   warning now keys off that (BTRFS_UNALLOC_WARN_GIB, default 20). A high
+#   metadata percentage with room to grow is logged at INFO instead
+#   (BTRFS_META_NOTE_PCT) and no longer suggests a balance -- a metadata
+#   balance is heavy I/O and not worth risking for a cosmetic number. If the
+#   unallocated figure can't be read, the old percentage-only warning is the
+#   fallback. Usage is now read once with `btrfs filesystem usage -b` (raw
+#   bytes) so the comparison is exact integer math.
+#
+# v4.2.18 fixes (false alarms):
+# - check_coral_dkms(): was targeting `uname -r` (the RUNNING kernel). It runs
+#   only when a kernel mismatch is detected, i.e. after an update but before
+#   reboot -- exactly when the running kernel's /usr/lib/modules dir and
+#   headers are already gone, so the build could never succeed and warned
+#   "DKMS build failed" even though the new kernel was fine. It now resolves
+#   the NEWEST installed linux-cachyos kernel via /usr/lib/modules/*/pkgbase,
+#   verifies that kernel's headers (build/ symlink) exist before attempting a
+#   build, only modprobes when target == running, and reports a missing
+#   /dev/apex_0 as expected-until-reboot instead of an error when the running
+#   kernel already has the modules loaded.
+# - check_pydantic_compat(): imports were tested as whoever ran the script
+#   (root under sudo/cron), but these services run as `matt` with
+#   --user-installed packages under ~/.local, which root's python3 cannot see
+#   -- a guaranteed false alarm for letta-mcp-http/cachetools. Imports are
+#   now tested as the unit's configured User= (via sudo -n -u, HOME set),
+#   and skipped with a debug note if that user can't be assumed.
 #
 # v4.2.17 additions:
 # - check_pydantic_compat(): after tonight's incident where a system Python
@@ -145,10 +238,18 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 # CONSTANTS & CONFIGURATION
 #######################################
 readonly SCRIPT_NAME="archOS Cleanup"
-readonly SCRIPT_VERSION="4.2.17"
+readonly SCRIPT_VERSION="4.3.0"
 
 readonly DATA_DIR="/var/lib/archos-cleanup"
 readonly SNAPSHOT_DIR="${DATA_DIR}/snapshots"
+readonly PREREBOOT_DIR="${DATA_DIR}/prereboot"
+readonly RESTORE_UNIT="/etc/systemd/system/archos-restore-containers.service"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly SCRIPT_PATH
+readonly CONTAINER_STOP_TIMEOUT=30      # docker stop grace per container (databases get double)
+readonly VM_SHUTDOWN_TIMEOUT=240        # seconds a VM gets to stop before it is destroyed
+readonly RESTORE_DB_SETTLE_SECS=20      # pause between starting databases and starting apps
+readonly DB_CONTAINER_RE='(postgres|mariadb|mysql|(^|[-_])db($|[-_])|redis|valkey|indexer|winboat)'
 readonly AUTO_LOG_DIR="/var/log/archos-cleanup"
 
 readonly SYSTEM_LOG_DIR="/var/log"
@@ -157,6 +258,10 @@ readonly VAR_TMP_DIR="/var/tmp"
 readonly MAX_SNAPSHOTS=3
 readonly LOG_RETENTION_DAYS=7
 readonly CACHE_VERSIONS=3
+
+# Btrfs health thresholds (check_btrfs_health)
+readonly BTRFS_UNALLOC_WARN_GIB=20  # WARN when unallocated space (room for new chunks) drops below this
+readonly BTRFS_META_NOTE_PCT=80     # INFO-note metadata chunks fuller than this percent
 
 # HP BIOS update settings
 readonly HP_DEVFW_PATH="/boot/EFI/HP/DEVFW"
@@ -168,8 +273,10 @@ DRY_RUN=false
 SKIP_UPDATE=false
 SKIP_BIOS_CHECK=false
 SKIP_BROKEN_LINKS=false
+ALLOW_PLASMA_SKEW=false  # --allow-plasma-skew: don't hold back Plasma pkgs ahead of the SonicDE base
 IGNORE_PKGS=()  # packages to pass to pacman --ignore
 INTERACTIVE=false
+RESTORE_CONTAINERS=false  # --restore-containers: boot-time mode used by archos-restore-containers.service
 LOG_FILE=""
 AUTO_LOG_FILE=""
 AUR_USER=""
@@ -186,8 +293,13 @@ declare -A STATS=(
   [dkms_rebuilt]=0
   [alexa_patch_reapplied]=0
   [pydantic_issues]=0
+  [plasma_held]=0
+  [plasma_broken]=0
+  [pacnew_files]=0
   [error_count]=0
 )
+
+declare -A PLASMA_GROUP=()  # names in the repo 'plasma' group (filled by load_plasma_group)
 
 #######################################
 # HELP & USAGE
@@ -204,11 +316,14 @@ OPTIONS:
   -d, --dry-run           Perform dry run (no actual changes)
   -s, --skip-update       Skip system updates
   -n, --no-backups        Disable Btrfs snapshots
-  -i, --interactive       Enable interactive mode (reboot prompt + Docker shutdown)
+  -i, --interactive       Enable interactive mode (reboot prompt + container/VM shutdown)
   -l, --log-file <path>   Also write log output to a file
       --skip-bios-check   Skip HP BIOS update check
       --skip-broken-links Skip broken shared library scan (also skips the prompt)
-  -i, --ignore-pkg PKG  Skip a package during update (repeatable; comma-sep ok)
+      --allow-plasma-skew Don't hold back Plasma pkgs newer than the SonicDE base
+  -I, --ignore-pkg PKG    Skip a package during update (repeatable; comma-sep ok)
+      --restore-containers Start the containers saved before the last --interactive reboot
+                          (run automatically at boot by archos-restore-containers.service)
   -V, --version           Show version information
 
 EXAMPLES:
@@ -220,7 +335,7 @@ EXAMPLES:
   $(basename "$0") -i -l /var/log/maintenance.log   # Interactive + log file
 
 NOTE: Must be run as root (sudo).
-      --interactive enables the reboot prompt and Docker Compose shutdown.
+      --interactive enables the reboot prompt plus the container/VM shutdown before it.
       Without it, reboot recommendations are logged but no action is taken.
 EOF
   exit 0
@@ -261,7 +376,10 @@ parse_args() {
       --skip-broken-links)
         SKIP_BROKEN_LINKS=true
         ;;
-      -i|--ignore-pkg)
+      --allow-plasma-skew)
+        ALLOW_PLASMA_SKEW=true
+        ;;
+      -I|--ignore-pkg)
         [[ $# -gt 1 ]] || { echo "Error: --ignore-pkg requires a package name"; exit 1; }
         IFS="," read -ra _pkgs <<< "$2"
         IGNORE_PKGS+=("${_pkgs[@]}")
@@ -271,6 +389,9 @@ parse_args() {
         [[ $# -gt 1 ]] || { echo "Error: --log-file requires a path argument"; exit 1; }
         LOG_FILE="$2"
         shift
+        ;;
+      --restore-containers)
+        RESTORE_CONTAINERS=true
         ;;
       -V|--version)
         show_version
@@ -366,7 +487,7 @@ count_repo_updates() {
     return
   fi
 
-  count=$(echo "$output" | grep -v "^::" | grep -v "^$" | wc -l | tr -d '[:space:]')
+  count=$(echo "$output" | grep -v "^::" | grep -v "^$" | grep -v "\[ignored\]" | wc -l | tr -d '[:space:]')
   [[ -z "$count" || "$count" == "0" ]] && count=0
 
   debug "Found $count repository updates (exit code: $rc)"
@@ -437,53 +558,226 @@ snapshot_post() {
 }
 
 #######################################
-# DOCKER COMPOSE
+# REBOOT PREP: CONTAINERS + VMS
 #######################################
-detect_compose_stacks() {
-  debug "Detecting Docker Compose stacks..."
-  if ! command -v docker >/dev/null 2>&1; then
-    debug "Docker not installed, skipping"
-    return
-  fi
-
-  docker ps -aq 2>/dev/null | while read -r container; do
-    docker inspect "$container" 2>/dev/null \
-      | grep -i "com.docker.compose.project.working_dir" \
-      | awk -F'"' '{print $4}'
-  done | sort -u
+# v4.3.0: replaces detect_compose_stacks()/stop_compose_stacks() (`compose down`).
+virsh_sys() {
+  if [[ $EUID -eq 0 ]]; then virsh -c qemu:///system "$@"; else sudo -n virsh -c qemu:///system "$@"; fi
 }
 
-stop_compose_stacks() {
-  local stacks
-  stacks=$(detect_compose_stacks)
-
-  if [[ -z "$stacks" ]]; then
-    info "No Docker Compose stacks detected"
-    return
-  fi
-
-  info "Stopping Docker Compose stacks before reboot..."
-  while read -r dir; do
-    local compose_file=""
-    if [[ -f "$dir/docker-compose.yml" ]]; then
-      compose_file="$dir/docker-compose.yml"
-    elif [[ -f "$dir/compose.yml" ]]; then
-      compose_file="$dir/compose.yml"
-    fi
-
-    if [[ -n "$compose_file" ]]; then
-      info "Stopping stack in: $dir"
-      if ! $DRY_RUN; then
-        (cd "$dir" && docker compose down) || warn "Failed to stop stack in $dir"
-      else
-        info "[DRY RUN] Would stop stack in: $dir"
-      fi
-    else
-      debug "No compose file found in $dir, skipping"
-    fi
-  done <<< "$stacks"
+# Ask a guest to stop itself. Best effort: the exit status is ignored because
+# the SSH session usually dies as the guest powers off.
+vm_soft_shutdown() {
+  local vm="$1" key_home
+  key_home=$(getent passwd "${AUR_USER:-root}" | cut -d: -f6)
+  local -a so=(-o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
+  case "$vm" in
+    homeassistant)
+      debug "VM: asking HAOS to shut itself down (ha host shutdown)"
+      timeout 30 ssh "${so[@]}" root@192.168.4.222 "ha host shutdown" >/dev/null 2>&1 || true
+      ;;
+    mailcow)
+      debug "VM: asking the mailcow guest to power off over SSH"
+      timeout 30 ssh "${so[@]}" -i "${key_home}/.ssh/id_ed25519_ansible" matt@192.168.4.225 "sudo -n /sbin/poweroff" >/dev/null 2>&1 || true
+      ;;
+    *)
+      debug "VM: no soft-shutdown helper for ${vm}; relying on the ACPI request"
+      ;;
+  esac
 }
 
+stop_containers_for_reboot() {
+  command -v docker >/dev/null 2>&1 || { debug "Docker not installed, skipping container shutdown"; return 0; }
+
+  local -a running=() phase1=() phase2=() left=()
+  local c
+  mapfile -t running < <(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+  if (( ${#running[@]} == 0 )); then
+    info "No running containers to stop"
+    return 0
+  fi
+  for c in "${running[@]}"; do
+    if [[ "$c" =~ $DB_CONTAINER_RE ]]; then phase2+=("$c"); else phase1+=("$c"); fi
+  done
+
+  info "Stopping ${#running[@]} container(s): ${#phase1[@]} app, ${#phase2[@]} database/stateful (databases last)"
+  if $DRY_RUN; then
+    info "[DRY RUN] Would save the running list to ${PREREBOOT_DIR}/containers-running.txt, then docker stop apps first and databases second"
+    return 0
+  fi
+
+  install -d -m 0755 "$PREREBOOT_DIR"
+  printf '%s\n' "${running[@]}" > "${PREREBOOT_DIR}/containers-running.txt"
+
+  if (( ${#phase1[@]} > 0 )); then
+    printf '%s\n' "${phase1[@]}" | xargs -r -P 8 -n 1 docker stop -t "$CONTAINER_STOP_TIMEOUT" >/dev/null 2>&1 || true
+  fi
+  if (( ${#phase2[@]} > 0 )); then
+    printf '%s\n' "${phase2[@]}" | xargs -r -P 4 -n 1 docker stop -t "$(( CONTAINER_STOP_TIMEOUT * 2 ))" >/dev/null 2>&1 || true
+  fi
+
+  mapfile -t left < <(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+  if (( ${#left[@]} > 0 )); then
+    warn "Still running after docker stop: ${left[*]}"
+  else
+    info "All ${#running[@]} containers stopped cleanly"
+  fi
+}
+
+shutdown_vms_for_reboot() {
+  command -v virsh >/dev/null 2>&1 || { debug "libvirt not installed, skipping VM shutdown"; return 0; }
+
+  local _out vm waited=0
+  local -a vms=() left=()
+  if ! _out=$(virsh_sys list --name 2>&1); then
+    warn "Cannot query libvirt (${_out}) — skipping VM shutdown"
+    return 0
+  fi
+  mapfile -t vms < <(printf '%s\n' "$_out" | sed '/^$/d')
+  if (( ${#vms[@]} == 0 )); then
+    info "No running VMs to shut down"
+    return 0
+  fi
+
+  info "Shutting down ${#vms[@]} VM(s): ${vms[*]} (graceful for up to ${VM_SHUTDOWN_TIMEOUT}s each, then forced power-off)"
+  for vm in "${vms[@]}"; do
+    if virsh_sys dominfo "$vm" 2>/dev/null | grep -qiE '^Autostart:[[:space:]]+disable'; then
+      warn "VM ${vm} has autostart disabled — it will NOT come back after the reboot on its own"
+    fi
+  done
+  if $DRY_RUN; then
+    for vm in "${vms[@]}"; do info "[DRY RUN] Would shut down VM: ${vm} (SSH soft shutdown, then ACPI, then destroy after ${VM_SHUTDOWN_TIMEOUT}s)"; done
+    return 0
+  fi
+
+  install -d -m 0755 "$PREREBOOT_DIR"
+  printf '%s\n' "${vms[@]}" > "${PREREBOOT_DIR}/vms-running.txt"
+  for vm in "${vms[@]}"; do
+    vm_soft_shutdown "$vm"
+    virsh_sys shutdown "$vm" >/dev/null 2>&1 || true
+  done
+
+  while (( waited < VM_SHUTDOWN_TIMEOUT )); do
+    mapfile -t left < <(virsh_sys list --name 2>/dev/null | sed '/^$/d')
+    (( ${#left[@]} == 0 )) && break
+    sleep 5
+    waited=$(( waited + 5 ))
+  done
+
+  mapfile -t left < <(virsh_sys list --name 2>/dev/null | sed '/^$/d')
+  for vm in "${left[@]}"; do
+    warn "VM ${vm} did not shut down within ${VM_SHUTDOWN_TIMEOUT}s — forcing power-off"
+    virsh_sys destroy "$vm" >/dev/null 2>&1 || warn "virsh destroy ${vm} failed"
+  done
+  if (( ${#left[@]} == 0 )); then info "All VMs shut down cleanly (${waited}s)"; fi
+}
+
+ensure_restore_unit() {
+  if $DRY_RUN; then
+    info "[DRY RUN] Would ensure ${RESTORE_UNIT} exists and is enabled (restarts the saved containers after boot)"
+    return 0
+  fi
+  local tmp
+  tmp=$(mktemp) || return 1
+  cat > "$tmp" <<UNIT
+[Unit]
+Description=Restart Docker containers that were running before a maintenance reboot
+Documentation=file://${SCRIPT_PATH}
+After=docker.service libvirtd.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=${PREREBOOT_DIR}/containers-running.txt
+
+[Service]
+Type=oneshot
+ExecStart=${SCRIPT_PATH} --restore-containers
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! cmp -s "$tmp" "$RESTORE_UNIT" 2>/dev/null; then
+    if ! install -m 0644 "$tmp" "$RESTORE_UNIT"; then
+      rm -f "$tmp"
+      warn "Could not write ${RESTORE_UNIT}"
+      return 1
+    fi
+    systemctl daemon-reload || true
+    info "Installed ${RESTORE_UNIT}"
+  fi
+  rm -f "$tmp"
+  if ! systemctl is-enabled archos-restore-containers.service >/dev/null 2>&1; then
+    systemctl enable archos-restore-containers.service >/dev/null 2>&1 || { warn "Could not enable archos-restore-containers.service"; return 1; }
+    info "Enabled archos-restore-containers.service"
+  fi
+}
+
+shutdown_for_reboot() {
+  # Unit first: stopping containers without a way to bring them back is the failure this replaces.
+  if ! ensure_restore_unit; then
+    error "Post-boot restore unit unavailable — not stopping containers (unless-stopped ones would not return after the reboot)"
+    return 1
+  fi
+  stop_containers_for_reboot || warn "Container shutdown step failed - continuing"
+  shutdown_vms_for_reboot    || warn "VM shutdown step failed - continuing"
+  $DRY_RUN || info "If the reboot does not happen, bring the containers back with: sudo ${SCRIPT_PATH} --restore-containers"
+}
+
+# Boot-time (or manual) counterpart: start whatever shutdown_for_reboot recorded.
+restore_containers_after_boot() {
+  local list="${PREREBOOT_DIR}/containers-running.txt"
+  if [[ ! -s "$list" ]]; then
+    info "No pre-reboot container list at ${list} — nothing to restore"
+    return 0
+  fi
+  command -v docker >/dev/null 2>&1 || { warn "Docker not installed — cannot restore containers"; return 1; }
+
+  local i c r
+  for i in $(seq 1 30); do
+    docker info >/dev/null 2>&1 && break
+    sleep 2
+  done
+  docker info >/dev/null 2>&1 || { warn "Docker daemon not responding after 60s — leaving ${list} in place"; return 1; }
+
+  local -a want=() running=() todo_db=() todo_app=() still=()
+  local -A is_up=()
+  mapfile -t want < "$list"
+  mapfile -t running < <(docker ps --format '{{.Names}}' 2>/dev/null)
+  for r in "${running[@]}"; do is_up[$r]=1; done
+  for c in "${want[@]}"; do
+    [[ -n "$c" ]] || continue
+    [[ -n "${is_up[$c]:-}" ]] && continue
+    if [[ "$c" =~ $DB_CONTAINER_RE ]]; then todo_db+=("$c"); else todo_app+=("$c"); fi
+  done
+
+  info "Restoring containers: ${#todo_db[@]} database/stateful + ${#todo_app[@]} app to start (${#want[@]} recorded, the rest are already running)"
+  if $DRY_RUN; then
+    info "[DRY RUN] Would start: ${todo_db[*]:-} ${todo_app[*]:-}"
+    return 0
+  fi
+
+  if (( ${#todo_db[@]} > 0 )); then
+    printf '%s\n' "${todo_db[@]}" | xargs -r -P 4 -n 1 docker start >/dev/null 2>&1 || true
+    sleep "$RESTORE_DB_SETTLE_SECS"
+  fi
+  if (( ${#todo_app[@]} > 0 )); then
+    printf '%s\n' "${todo_app[@]}" | xargs -r -P 8 -n 1 docker start >/dev/null 2>&1 || true
+  fi
+  sleep 15
+
+  is_up=()
+  mapfile -t running < <(docker ps --format '{{.Names}}' 2>/dev/null)
+  for r in "${running[@]}"; do is_up[$r]=1; done
+  for c in "${want[@]}"; do
+    if [[ -n "$c" && -z "${is_up[$c]:-}" ]]; then still+=("$c"); fi
+  done
+  if (( ${#still[@]} > 0 )); then
+    warn "Not running after restore: ${still[*]} (list kept at ${list})"
+    return 1
+  fi
+  mv -f "$list" "${list}.done"
+  info "All ${#want[@]} recorded containers are running again"
+}
 
 #######################################
 # CORAL TPU DKMS CHECK
@@ -505,8 +799,8 @@ stop_compose_stacks() {
 # sufficient going forward; no kernel pin should be needed again for
 # this reason.
 check_coral_dkms() {
-  local kernel
-  kernel=$(uname -r)
+  local running target dkms_ver
+  running=$(uname -r)
 
   # Check if gasket is registered with DKMS at all
   if ! dkms status gasket 2>/dev/null | grep -q "gasket/"; then
@@ -514,42 +808,53 @@ check_coral_dkms() {
     return
   fi
 
-  # Check if modules are already built for the installed kernel
-  local installed_kernel
-  installed_kernel=$(pacman -Q linux-cachyos 2>/dev/null | awk '{print $2}' | cut -d- -f1)
-  if [[ -z "$installed_kernel" ]]; then
-    debug "CORAL: Cannot detect installed kernel version — skipping DKMS check"
+  # Target = newest installed linux-cachyos kernel (the one we will boot next).
+  # Identify by pkgbase so other kernel dirs / leftovers are ignored. After an
+  # update the RUNNING kernel's module dir and headers are already gone, so it
+  # must not be used as the build target.
+  target=$(grep -lx 'linux-cachyos' /usr/lib/modules/*/pkgbase 2>/dev/null \
+    | xargs -r -n1 dirname | xargs -r -n1 basename | sort -V | tail -n1)
+  if [[ -z "$target" ]]; then
+    debug "CORAL: Cannot detect installed linux-cachyos module dir — skipping DKMS check"
     return
   fi
+  debug "CORAL: running=${running} target=${target}"
 
-  local dkms_ver
   dkms_ver=$(dkms status gasket 2>/dev/null | awk -F'[/,: ]+' '{print $2}' | head -1)
 
-  # Check for modules built specifically for the RUNNING kernel, not any kernel.
-  # After a reboot into a new kernel, dkms may show "installed" for the OLD kernel
-  # and incorrectly skip the rebuild — grep for the current kernel string explicitly.
-  if dkms status "gasket/${dkms_ver}" 2>/dev/null | grep -q "${kernel}.*installed"; then
-    info "CORAL: gasket/${dkms_ver} already installed for kernel ${kernel} — skipping"
+  # Already built/installed for the target kernel?
+  if dkms status "gasket/${dkms_ver}" -k "$target" 2>/dev/null | grep -q "installed"; then
+    info "CORAL: gasket/${dkms_ver} already installed for kernel ${target} — skipping"
     return
   fi
 
-  # Secondary: confirm .ko files actually exist on disk for this kernel
-  if [[ -f "/usr/lib/modules/${kernel}/updates/dkms/gasket.ko.zst" ]] || \
-     [[ -f "/usr/lib/modules/${kernel}/updates/dkms/gasket.ko" ]]; then
-    info "CORAL: gasket .ko present on disk for ${kernel} — skipping rebuild"
+  # Secondary: confirm .ko files actually exist on disk for the target kernel
+  if [[ -f "/usr/lib/modules/${target}/updates/dkms/gasket.ko.zst" ]] || \
+     [[ -f "/usr/lib/modules/${target}/updates/dkms/gasket.ko" ]]; then
+    info "CORAL: gasket .ko present on disk for ${target} — skipping rebuild"
     return
   fi
 
-  info "CORAL: gasket/${dkms_ver} not built for kernel ${kernel} — rebuilding now..."
-  $DRY_RUN && { info "[DRY RUN] Would run: dkms install gasket/${dkms_ver} -k ${kernel}"; return; }
+  # DKMS needs the target kernel's headers; without them a build cannot succeed.
+  if [[ ! -e "/usr/lib/modules/${target}/build" ]]; then
+    warn "CORAL: headers for ${target} are not installed (linux-cachyos-headers) — cannot build gasket yet"
+    return
+  fi
 
-  if sudo dkms install "gasket/${dkms_ver}" -k "$kernel" 2>&1 | while IFS= read -r line; do debug "CORAL: $line"; done; then
-    info "CORAL: Build succeeded — loading modules"
-    sudo modprobe gasket 2>/dev/null && sudo modprobe apex 2>/dev/null || warn "CORAL: modprobe failed — modules will load on next boot"
+  info "CORAL: gasket/${dkms_ver} not built for kernel ${target} — rebuilding now..."
+  $DRY_RUN && { info "[DRY RUN] Would run: dkms install gasket/${dkms_ver} -k ${target}"; return; }
+
+  if sudo dkms install "gasket/${dkms_ver}" -k "$target" 2>&1 | while IFS= read -r line; do debug "CORAL: $line"; done; then
     local _r=$(( STATS[dkms_rebuilt] + 1 ))
     STATS[dkms_rebuilt]=$_r
+    if [[ "$target" == "$running" ]]; then
+      info "CORAL: Build succeeded — loading modules"
+      sudo modprobe gasket 2>/dev/null && sudo modprobe apex 2>/dev/null || warn "CORAL: modprobe failed — modules will load on next boot"
+    else
+      info "CORAL: Build succeeded for ${target} — modules will load after reboot (running ${running})"
+    fi
   else
-    warn "CORAL: DKMS build failed — /dev/apex_0 will be absent after reboot until manually rebuilt"
+    warn "CORAL: DKMS build failed for ${target} — /dev/apex_0 will be absent after reboot until manually rebuilt"
   fi
 }
 
@@ -558,13 +863,36 @@ check_coral_dkms() {
 #######################################
 check_alexa_media_patch() {
   local ha_host="root@192.168.4.222"
-  local patch_script="/homeassistant/custom_components/alexa_media/reapply_patch.sh"
+  local am_dir="/homeassistant/custom_components/alexa_media"
+  local patch_script="${am_dir}/reapply_patch.sh"
   local ha_label="192.168.4.222"
+  local ver_file="${DATA_DIR}/alexa_media.version"
+  local -a ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5)
 
   debug "ALEXA: Checking alexa_media update_last_called patch on ${ha_label}"
 
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$ha_host" "test -x '$patch_script'" 2>/dev/null; then
-    warn "ALEXA: Cannot reach ${ha_label} (or reapply_patch.sh missing) — skipping"
+  # v4.3.0: "HA unreachable" and "patch script gone" are different problems.
+  if ! ssh "${ssh_opts[@]}" "$ha_host" true 2>/dev/null; then
+    warn "ALEXA: Cannot reach ${ha_label} over SSH — skipping"
+    return
+  fi
+
+  local _ver="" _last=""
+  _ver=$(ssh "${ssh_opts[@]}" "$ha_host" "cat '${am_dir}/manifest.json'" 2>/dev/null | awk -F'"' '/"version"/ {print $4; exit}') || true
+  if [[ -z "$_ver" ]]; then
+    info "ALEXA: alexa_media is not installed on ${ha_label} — nothing to check"
+    return
+  fi
+  debug "ALEXA: alexa_media v${_ver} on ${ha_label}"
+
+  if ! ssh "${ssh_opts[@]}" "$ha_host" "test -x '$patch_script'" 2>/dev/null; then
+    [[ -r "$ver_file" ]] && _last=$(<"$ver_file")
+    if [[ "$_last" != "$_ver" ]]; then
+      warn "ALEXA: alexa_media v${_ver} on ${ha_label} has no reapply_patch.sh (a HACS update replaces the integration folder) — patch check skipped; confirm update_last_called still works, or restore the script"
+      $DRY_RUN || { mkdir -p "$DATA_DIR" && printf '%s\n' "$_ver" > "$ver_file"; } || true
+    else
+      info "ALEXA: alexa_media v${_ver}: reapply_patch.sh still absent (already flagged for this version) — skipping"
+    fi
     return
   fi
 
@@ -574,7 +902,7 @@ check_alexa_media_patch() {
   fi
 
   local _output
-  if ! _output=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$ha_host" "$patch_script" 2>&1); then
+  if ! _output=$(ssh "${ssh_opts[@]}" "$ha_host" "$patch_script" 2>&1); then
     warn "ALEXA: reapply_patch.sh exited non-zero on ${ha_label} — manual check needed:"
     while IFS= read -r line; do warn "ALEXA: $line"; done <<< "$_output"
     return
@@ -588,6 +916,25 @@ check_alexa_media_patch() {
     local _r=$(( STATS[alexa_patch_reapplied] + 1 ))
     STATS[alexa_patch_reapplied]=$_r
   fi
+}
+
+#######################################
+# UNMERGED CONFIG FILES (.pacnew / .pacsave)
+#######################################
+check_pacnew() {
+  debug "PACNEW: Looking for unmerged .pacnew/.pacsave files under /etc"
+  local -a files=()
+  local f
+  mapfile -t files < <(find /etc -xdev \( -name '*.pacnew' -o -name '*.pacsave' \) -not -path '/etc/pacman.d/gnupg/*' 2>/dev/null | sort)
+  STATS[pacnew_files]=${#files[@]}
+  if (( ${#files[@]} == 0 )); then
+    debug "PACNEW: none found"
+    return 0
+  fi
+  warn "PACNEW: ${#files[@]} unmerged config file(s) — compare with 'diff' or 'sudo pacdiff', then merge or delete:"
+  for f in "${files[@]}"; do
+    warn "PACNEW:   ${f} ($(date -r "$f" '+%F' 2>/dev/null || echo '?'))"
+  done
 }
 
 #######################################
@@ -613,15 +960,40 @@ check_reboot_needed() {
     return
   fi
 
-  # Extract version (e.g. 6.12.4.cachyos-1 -> 6.12.4.cachyos)
-  installed_kernel=$(pacman -Q "$kernel_pkg" 2>/dev/null | awk '{print $2}' | cut -d- -f1)
+  # v4.2.21: compare the FULL running release (uname -r, e.g. 7.3.6-1-cachyos)
+  # with the newest installed kernel of the same pkgbase. Cutting the pacman
+  # version at the first dash dropped pkgrel, so 7.3.6-1 -> 7.3.6-3 looked equal.
+  local newest_dir="" running_base=""
+  newest_dir=$(grep -lx "$kernel_pkg" /usr/lib/modules/*/pkgbase 2>/dev/null \
+    | xargs -r -n1 dirname | xargs -r -n1 basename | sort -V | tail -n1) || true
 
-  debug "Running kernel: $current_kernel | Installed ($kernel_pkg): $installed_kernel"
-
-  # Compare the installed version prefix against the running kernel string
-  if [[ "$current_kernel" != *"$installed_kernel"* ]]; then
+  if [[ -d "/usr/lib/modules/${current_kernel}" ]]; then
+    running_base=$(cat "/usr/lib/modules/${current_kernel}/pkgbase" 2>/dev/null) || true
+  elif [[ -n "$newest_dir" ]]; then
+    # The running kernel's module dir is gone: the package was replaced under it.
     reboot_needed=1
-    debug "Kernel mismatch detected — reboot recommended"
+    debug "Running kernel ${current_kernel} has no /usr/lib/modules dir (replaced by ${newest_dir}) — reboot recommended"
+  fi
+
+  if [[ "$reboot_needed" -eq 0 ]]; then
+    if [[ -n "$newest_dir" ]]; then
+      debug "Running kernel: $current_kernel | Newest installed ($kernel_pkg): $newest_dir"
+      if [[ -n "$running_base" && "$running_base" != "$kernel_pkg" ]]; then
+        debug "Running kernel belongs to ${running_base}, not ${kernel_pkg} — skipping version comparison"
+      elif [[ "$current_kernel" != "$newest_dir" ]]; then
+        reboot_needed=1
+        debug "Kernel mismatch detected (running ${current_kernel}, installed ${newest_dir}) — reboot recommended"
+      fi
+    else
+      # Fallback: no pkgbase dir found; use the old version-prefix comparison
+      # (e.g. 6.12.4.cachyos-1 -> 6.12.4.cachyos). Cannot see pkgrel-only bumps.
+      installed_kernel=$(pacman -Q "$kernel_pkg" 2>/dev/null | awk '{print $2}' | cut -d- -f1)
+      debug "Running kernel: $current_kernel | Installed ($kernel_pkg): $installed_kernel (fallback comparison)"
+      if [[ "$current_kernel" != *"$installed_kernel"* ]]; then
+        reboot_needed=1
+        debug "Kernel mismatch detected — reboot recommended"
+      fi
+    fi
   fi
 
   echo "$reboot_needed"
@@ -641,12 +1013,14 @@ handle_reboot() {
     check_coral_dkms
     if $INTERACTIVE; then
       warn "Kernel update detected — a reboot is recommended"
-      read -rp "Reboot now? (Docker Compose stacks will be stopped first) (y/N): " choice
+      choice=""
+      read -rp "Reboot now? (containers and VMs are shut down first; containers restart after boot) (y/N): " choice || choice=""
       if [[ "$choice" =~ ^[Yy]$ ]]; then
-        stop_compose_stacks
+        shutdown_for_reboot || { warn "Reboot aborted — the pre-reboot shutdown could not be prepared"; return; }
         info "Rebooting system..."
         $DRY_RUN && { info "[DRY RUN] Would reboot now"; return; }
-        reboot
+        sync
+        systemctl reboot
       else
         info "Reboot skipped by user"
       fi
@@ -804,6 +1178,9 @@ update_system() {
   # Defensive numeric coercion
   STATS[updates_repo]=$((STATS[updates_repo] + 0))
   STATS[updates_aur]=$((STATS[updates_aur] + 0))
+
+  # v4.2.20: hold back Plasma pkgs that are ahead of the SonicDE base (adds to IGNORE_PKGS)
+  check_plasma_sonic_skew || true
 
   info "Repo updates available: ${STATS[updates_repo]}"
   info "AUR updates available:  ${STATS[updates_aur]}"
@@ -1093,10 +1470,27 @@ check_pydantic_compat() {
       continue
     fi
 
+    # Test imports as the unit's configured User= (these services run as a
+    # normal user with --user-installed packages under ~/.local, which root's
+    # python3 cannot see). Skip, rather than false-alarm, if we can't become
+    # that user non-interactively.
+    local svc_user py_cmd=(python3)
+    svc_user=$(systemctl show -p User --value "$svc" 2>/dev/null)
+    [[ -z "$svc_user" ]] && svc_user="root"
+    if [[ "$svc_user" != "$(id -un)" ]]; then
+      if sudo -n -u "$svc_user" true >/dev/null 2>&1; then
+        py_cmd=(sudo -n -u "$svc_user" -H python3)
+      else
+        debug "PYCHECK: cannot assume user '$svc_user' for $svc — skipping"
+        continue
+      fi
+    fi
+    debug "PYCHECK: $svc imports tested as user '$svc_user'"
+
     modules="${PY_SERVICE_MODULES[$svc]}"
     for mod in $modules; do
-      if ! python3 -c "import ${mod}" >/dev/null 2>&1; then
-        warn "PYCHECK: $svc depends on '$mod', which fails to import under $current_py — will crash-loop on next start/restart"
+      if ! "${py_cmd[@]}" -c "import ${mod}" >/dev/null 2>&1; then
+        warn "PYCHECK: $svc depends on '$mod', which fails to import for user '$svc_user' under $current_py — will crash-loop on next start/restart"
         STATS[pydantic_issues]=$(( STATS[pydantic_issues] + 1 ))
         flagged=1
       fi
@@ -1110,24 +1504,227 @@ check_pydantic_compat() {
   fi
 }
 
+# -----------------------------------------------------------------------------
+# Plasma / SonicDE version-skew guard [v4.2.20]
+# SonicDE ships its own Plasma base (sonic-workspace, 6.7.x) and its own
+# libPlasma. The Arch/CachyOS repos track upstream Plasma, so a full upgrade
+# can pull in upstream plasma-group packages newer than that base. Their
+# applets link a libPlasma soname Sonic does not provide, fail to load, and
+# show up as "Unknown" entries in the system tray.
+#   check_plasma_sonic_skew() - pre-upgrade: hold back plasma-group updates
+#                               that are ahead of the Sonic base
+#   check_plasma_applets()    - post-upgrade: ldd every Plasma plugin
+#   check_plasma_pins()       - warn about IgnorePkg pins Sonic has outgrown
+# -----------------------------------------------------------------------------
+
+# Prints the Plasma "major.minor" SonicDE is built on (e.g. 6.7), or nothing
+# if sonic-workspace is not installed.
+get_sonic_plasma_base() {
+  local v
+  v=$(pacman -Q sonic-workspace 2>/dev/null | awk '{print $2}') || true
+  [[ -n "$v" ]] || return 0
+  v="${v#*:}"   # strip epoch
+  v="${v%-*}"   # strip pkgrel
+  local -a p
+  IFS=. read -ra p <<< "$v"
+  if [[ -n "${p[0]:-}" && -n "${p[1]:-}" ]]; then
+    echo "${p[0]}.${p[1]}"
+  fi
+  return 0
+}
+
+# plasma_ahead <pkg version> <base major.minor>
+# True when the version has the same major as the base but a higher minor.
+plasma_ahead() {
+  local ver="${1#*:}" base="$2"
+  ver="${ver%-*}"
+  local -a v b
+  IFS=. read -ra v <<< "$ver"
+  IFS=. read -ra b <<< "$base"
+  local vmaj="${v[0]:-0}" vmin="${v[1]:-0}" bmaj="${b[0]:-0}" bmin="${b[1]:-0}"
+  vmaj="${vmaj%%[!0-9]*}"; vmin="${vmin%%[!0-9]*}"
+  bmaj="${bmaj%%[!0-9]*}"; bmin="${bmin%%[!0-9]*}"
+  (( 10#${vmaj:-0} == 10#${bmaj:-0} && 10#${vmin:-0} > 10#${bmin:-0} ))
+}
+
+load_plasma_group() {
+  PLASMA_GROUP=()
+  local _g _pkg
+  while read -r _g _pkg; do
+    if [[ -n "$_pkg" ]]; then
+      PLASMA_GROUP["$_pkg"]=1
+    fi
+  done < <(pacman -Sg plasma 2>/dev/null)
+  return 0
+}
+
+check_plasma_sonic_skew() {
+  local base
+  base=$(get_sonic_plasma_base)
+  if [[ -z "$base" ]]; then
+    debug "PLASMA: sonic-workspace not installed — skipping Plasma skew guard"
+    return 0
+  fi
+
+  load_plasma_group
+  if (( ${#PLASMA_GROUP[@]} == 0 )); then
+    debug "PLASMA: 'plasma' group not found in sync databases — skipping skew guard"
+    return 0
+  fi
+
+  local out
+  out=$(timeout 60 pacman -Qu 2>/dev/null) || true
+
+  local -a held=() held_desc=()
+  local name oldv arrow newv rest
+  while read -r name oldv arrow newv rest; do
+    [[ "$arrow" == "->" ]] || continue
+    [[ "$rest" == *"[ignored]"* ]] && continue
+    [[ -n "${PLASMA_GROUP[$name]:-}" ]] || continue
+    plasma_ahead "$newv" "$base" || continue
+    held+=("$name")
+    held_desc+=("$name ${oldv#*:} -> ${newv#*:}")
+  done <<< "$out"
+
+  if (( ${#held[@]} == 0 )); then
+    debug "PLASMA: no pending Plasma updates ahead of the SonicDE base ($base)"
+    return 0
+  fi
+
+  if $ALLOW_PLASMA_SKEW; then
+    warn "PLASMA: ${#held[@]} pending Plasma package(s) are ahead of the SonicDE base ($base) but --allow-plasma-skew is set — NOT holding back: ${held[*]}"
+    return 0
+  fi
+
+  warn "PLASMA: holding back ${#held[@]} Plasma package(s) newer than the SonicDE base ($base):"
+  local d
+  for d in "${held_desc[@]}"; do
+    warn "PLASMA:   $d"
+  done
+  warn "PLASMA: Sonic ships its own libPlasma for $base; newer upstream applets fail to load and show as 'Unknown' in the tray. Use --allow-plasma-skew to override."
+
+  local p q dup
+  for p in "${held[@]}"; do
+    dup=false
+    for q in "${IGNORE_PKGS[@]:-}"; do
+      if [[ "$q" == "$p" ]]; then dup=true; fi
+    done
+    if ! $dup; then IGNORE_PKGS+=("$p"); fi
+  done
+
+  STATS[plasma_held]=$(( STATS[plasma_held] + ${#held[@]} ))
+  STATS[updates_repo]=$(( STATS[updates_repo] - ${#held[@]} ))
+  if (( STATS[updates_repo] < 0 )); then STATS[updates_repo]=0; fi
+  return 0
+}
+
+# Post-upgrade, read-only: a Plasma plugin whose libraries don't resolve will
+# not load, and the tray shows it as "Unknown".
+check_plasma_applets() {
+  local plugin_root="/usr/lib/qt6/plugins/plasma"
+  if [[ ! -d "$plugin_root" ]] || ! command -v ldd >/dev/null 2>&1; then
+    debug "PLASMA: no Plasma plugin dir or no ldd — skipping applet check"
+    return 0
+  fi
+
+  info "Checking Plasma plugins for unresolved libraries..."
+  local f missing owner total=0 broken=0
+  local -A bad_owners=()
+  while IFS= read -r -d '' f; do
+    total=$((total + 1))
+    missing=$(ldd "$f" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ') || true
+    [[ -n "${missing// /}" ]] || continue
+    owner=$(pacman -Qqo "$f" 2>/dev/null) || owner="unowned"
+    warn "PLASMA: $(basename "$f") [$owner] cannot resolve: ${missing% }"
+    broken=$((broken + 1))
+    bad_owners["$owner"]=1
+  done < <(find "$plugin_root" -type f -name '*.so' -print0 2>/dev/null)
+
+  STATS[plasma_broken]=$broken
+  if (( broken == 0 )); then
+    debug "PLASMA: all $total Plasma plugins resolve their libraries"
+    return 0
+  fi
+
+  local base
+  base=$(get_sonic_plasma_base)
+  warn "PLASMA: $broken broken Plasma plugin(s) from: ${!bad_owners[*]} — they will show as 'Unknown' in the tray."
+  warn "PLASMA: Fix: downgrade the package(s) to the ${base:-SonicDE-matching} build (check /var/cache/pacman/pkg), add them to IgnorePkg, then: systemctl --user restart plasma-plasmashell"
+  return 0
+}
+
+# Warn-only: never edits /etc/pacman.conf.
+check_plasma_pins() {
+  local base
+  base=$(get_sonic_plasma_base)
+  [[ -n "$base" ]] || return 0
+
+  local pins
+  pins=$(pacman-conf IgnorePkg 2>/dev/null) || return 0
+  [[ -n "$pins" ]] || return 0
+
+  load_plasma_group
+  local pin repo_ver
+  local -a stale=()
+  for pin in $pins; do
+    [[ -n "${PLASMA_GROUP[$pin]:-}" ]] || continue
+    repo_ver=$(pacman -Si "$pin" 2>/dev/null | awk '/^Version/ {print $3; exit}') || true
+    [[ -n "$repo_ver" ]] || continue
+    if ! plasma_ahead "$repo_ver" "$base"; then
+      stale+=("$pin")
+      warn "PLASMA: IgnorePkg pin '$pin' looks stale — repo version $repo_ver is no longer ahead of the SonicDE base ($base)"
+    fi
+  done
+
+  if (( ${#stale[@]} > 0 )); then
+    warn "PLASMA: remove from IgnorePkg in /etc/pacman.conf: ${stale[*]}"
+  else
+    debug "PLASMA: Plasma IgnorePkg pins are still needed (repo is ahead of Sonic $base)"
+  fi
+  return 0
+}
+
 check_btrfs_health() {
   info "Checking Btrfs metadata usage and subvolume health..."
 
-  local meta_line meta_pct
-  meta_line=$(sudo btrfs filesystem usage / 2>/dev/null | grep -E "^Metadata,")
+  # One call in raw bytes so the unallocated-space math is exact integer
+  # arithmetic instead of parsing GiB/TiB strings.
+  local usage_out meta_line meta_pct unalloc_bytes unalloc_gib meta_high=false
+  usage_out=$(sudo btrfs filesystem usage -b / 2>/dev/null) || true
+  meta_line=$(echo "$usage_out" | grep -E "^Metadata," || true)
   if [[ -z "$meta_line" ]]; then
     debug "Could not read Btrfs metadata usage; skipping"
     return 0
   fi
 
-  # Extract percentage like "91.80%" from "Metadata,DUP: Size:25.00GiB, Used:22.95GiB (91.80%)"
-  meta_pct=$(echo "$meta_line" | grep -oP '\(\K[0-9.]+(?=%\))')
+  # Extract percentage like "91.80%" from "Metadata,DUP: Size:26843545600, Used:24641536000 (91.80%)"
+  meta_pct=$(echo "$meta_line" | grep -oP '\(\K[0-9.]+(?=%\))' || true)
+
+  # "Device unallocated:   709683630080" -> bytes (third whitespace-separated field)
+  unalloc_bytes=$(echo "$usage_out" | awk '/Device unallocated:/ {print $3; exit}' || true)
 
   if [[ -n "$meta_pct" ]]; then
-    debug "Btrfs metadata usage: ${meta_pct}%"
-    if (( $(echo "$meta_pct > 80" | bc -l 2>/dev/null || echo 0) )); then
-      warn "Btrfs metadata usage is high: ${meta_pct}% -- consider a balance pass or check for orphaned subvolumes"
+    debug "Btrfs metadata usage: ${meta_pct}% of allocated metadata chunks"
+    if (( $(echo "$meta_pct > $BTRFS_META_NOTE_PCT" | bc -l 2>/dev/null || echo 0) )); then
+      meta_high=true
     fi
+  fi
+
+  # Metadata fullness is measured against chunks that are already allocated,
+  # and Btrfs just allocates another one when it needs it. What actually ends
+  # in a surprise ENOSPC is running out of UNALLOCATED space, so warn on that;
+  # a high percentage with room to grow only earns an INFO line.
+  if [[ "$unalloc_bytes" =~ ^[0-9]+$ ]]; then
+    unalloc_gib=$(( unalloc_bytes / 1073741824 ))
+    debug "Btrfs unallocated space: ${unalloc_gib} GiB (warn below ${BTRFS_UNALLOC_WARN_GIB} GiB)"
+    if (( unalloc_gib < BTRFS_UNALLOC_WARN_GIB )); then
+      warn "Btrfs unallocated space is low: ${unalloc_gib} GiB (metadata ${meta_pct:-unknown}% full) -- new chunks can't be allocated much longer; free space or prune snapshots, then consider a balance"
+    elif $meta_high; then
+      info "Btrfs metadata is ${meta_pct}% of its allocated chunks, but ${unalloc_gib} GiB is unallocated so it can grow -- no balance needed"
+    fi
+  elif $meta_high; then
+    # Unallocated space unreadable: fall back to the old percentage-only warning
+    warn "Btrfs metadata usage is high: ${meta_pct}% (unallocated space unreadable) -- consider a balance pass or check for orphaned subvolumes"
   fi
 
   # Flag anything that looks like a manual rollback/backup tree left behind.
@@ -1440,6 +2037,20 @@ write_rolling_log() {
 main() {
   parse_args "$@"
 
+  # v4.3.0: boot-time mode used by archos-restore-containers.service
+  if $RESTORE_CONTAINERS; then
+    if $DRY_RUN; then
+      AUTO_LOG_FILE=""
+    else
+      [[ $EUID -eq 0 ]] || { echo "Must be run as root"; exit 1; }
+      mkdir -p "$AUTO_LOG_DIR"
+      AUTO_LOG_FILE="${AUTO_LOG_DIR}/$(date '+%F_%H-%M-%S')_restore.log"
+    fi
+    info "Starting $SCRIPT_NAME v$SCRIPT_VERSION (--restore-containers)"
+    restore_containers_after_boot
+    return
+  fi
+
   # Auto-log: dry-run goes to ~/.local/log to avoid requiring root
   local _run_type="live"
   local _log_dir="$AUTO_LOG_DIR"
@@ -1475,11 +2086,14 @@ main() {
   # after it under `set -e`. See error() history note above -- this is
   # the same class of bug, just at the main() call-site level.
   update_system           || { STATS[error_count]=$((STATS[error_count] + 1)); warn "update_system step failed - continuing with remaining checks"; }
+  check_plasma_applets    || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_plasma_applets step failed - continuing"; }
+  check_plasma_pins       || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_plasma_pins step failed - continuing"; }
   check_pydantic_compat   || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_pydantic_compat step failed - continuing"; }
   check_bios_update       || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_bios_update step failed - continuing"; }
   check_alexa_media_patch || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_alexa_media_patch step failed - continuing"; }
   check_port_conflicts    || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_port_conflicts step failed - continuing"; }
   check_btrfs_health      || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_btrfs_health step failed - continuing"; }
+  check_pacnew            || { STATS[error_count]=$((STATS[error_count] + 1)); warn "check_pacnew step failed - continuing"; }
   clean_cache             || { STATS[error_count]=$((STATS[error_count] + 1)); warn "clean_cache step failed - continuing"; }
   remove_orphans          || { STATS[error_count]=$((STATS[error_count] + 1)); warn "remove_orphans step failed - continuing"; }
   clean_logs              || { STATS[error_count]=$((STATS[error_count] + 1)); warn "clean_logs step failed - continuing"; }
@@ -1501,6 +2115,9 @@ main() {
   info "  Coral DKMS rebuilt:     ${STATS[dkms_rebuilt]}"
   info "  Alexa patch reapplied:  ${STATS[alexa_patch_reapplied]}"
   info "  Python/pip compat issues: ${STATS[pydantic_issues]}"
+  info "  Plasma pkgs held back:  ${STATS[plasma_held]}"
+  info "  Plasma plugins broken:  ${STATS[plasma_broken]}"
+  info "  Unmerged .pacnew files: ${STATS[pacnew_files]}"
   info "  Packages removed:       ${STATS[packages_removed]}"
   info "  Errors encountered:     ${STATS[error_count]}"
   info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

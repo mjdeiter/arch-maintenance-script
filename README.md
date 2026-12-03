@@ -10,9 +10,10 @@ A comprehensive system maintenance script for CachyOS (Arch-based) systems. Hand
 - **Coral TPU / DKMS** — rebuilds `gasket`/`apex` DKMS modules against the actually-installed kernel after a kernel bump, so `/dev/apex_0` survives a reboot without manual intervention
 - **Python/pip compatibility check** — catches a system Python version bump silently breaking `--user`-installed packages with compiled C extensions before they crash-loop a service
 - **Crash-loop / port-conflict detection** — flags services with high restart counts, tails the last journalctl error line for each so no manual log dig is needed
-- **Docker** — graceful Compose shutdown before updates, container/image cleanup
+- **Reboot prep (`--interactive`)** — stops containers (apps first, databases second) and shuts down libvirt VMs gracefully before rebooting; `archos-restore-containers.service` starts the saved containers again after boot
 - **HP BIOS staging** — automatic detection and staging of BIOS updates via HP FTP catalog
-- **Remote Home Assistant check** — verifies a custom-component patch on the HA host is still applied, reapplies it if a HACS update overwrote it
+- **Remote Home Assistant check** — verifies a custom-component patch on the HA host is still applied, reapplies it if a HACS update overwrote it; tells "HA unreachable" apart from "patch script missing"
+- **`.pacnew` / `.pacsave` check** — lists unmerged config files under `/etc`
 - **Log management** — auto-log every run, configurable retention, log rotation
 - **Dry-run mode** — full preview of what would be done, no root required, logs to `~/.local/log/`
 - **Kernel mismatch detection** — warns if running kernel differs from installed
@@ -41,7 +42,9 @@ sudo ./cachyos-maintenance.sh -i -l /var/log/maintenance.log
 |------|-------------|
 | `-d`, `--dry-run` | Preview mode — no changes made, no root required |
 | `-v`, `--verbose` | Enable debug logging |
-| `-i`, `--interactive` | Prompt before each major step |
+| `-i`, `--interactive` | Reboot prompt; on yes, shuts down containers and VMs first |
+| `-I PKG`, `--ignore-pkg PKG` | Skip a package during update (repeatable, comma-separated ok) |
+| `--restore-containers` | Start the containers recorded before the last interactive reboot (run at boot by the restore unit) |
 | `-l FILE`, `--log-file FILE` | Also log to a custom file path |
 | `-h`, `--help` | Show help |
 

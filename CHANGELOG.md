@@ -4,6 +4,41 @@ All notable changes to cachyos-maintenance.sh are documented here.
 
 ---
 
+## [4.3.0] — reboot prep rewrite, Alexa check fix, .pacnew check
+
+### Changed
+- `--interactive` reboot path: replaced `docker compose down` (which removed the
+  containers, so nothing came back after the reboot) with `shutdown_for_reboot()`.
+  It records the running containers, `docker stop`s them (apps first, databases
+  second), shuts down the libvirt VMs, then reboots. Needed because docker has
+  `live-restore` on and `libvirt-guests` is disabled, so a plain reboot stops
+  neither, and stopped `unless-stopped` containers do not return on their own.
+- VM shutdown: `homeassistant` and `mailcow` never honored the ACPI request
+  (mailcow's Devuan guest has no `acpid`; neither VM has a guest agent), so every
+  host reboot hard-killed them. The script now asks the guest to stop over SSH
+  (`ha host shutdown` / `poweroff`), sends `virsh shutdown` as a fallback, and
+  destroys a VM still running after 240 s.
+- `check_alexa_media_patch()`: "HA unreachable" and "`reapply_patch.sh` missing"
+  are separate cases and report the installed alexa_media version. The
+  missing-script warning fires once per version, then drops to INFO.
+- `--ignore-pkg` short flag is now `-I` (`-i` always resolved to `--interactive`).
+
+### Added
+- `archos-restore-containers.service` (installed on first interactive reboot) and
+  `--restore-containers`: start the containers recorded before the reboot.
+- `check_pacnew()`: lists unmerged `.pacnew`/`.pacsave` files under `/etc`.
+
+## [4.2.21] — reboot detection fix
+
+### Fixed
+- `check_reboot_needed()` compared only the upstream part of the kernel version,
+  so a pkgrel-only bump (7.3.6-1 to 7.3.6-3) logged "No reboot required". It now
+  compares the full running release with the newest installed kernel.
+- `--interactive` "Reboot now?" prompt no longer aborts the run when there is no
+  TTY.
+
+---
+
 ## [4.2.17] — merge origin with 5 weeks of local work; Python/pip compat check
 
 Origin (`main`) and this box's local copy of the script had diverged
