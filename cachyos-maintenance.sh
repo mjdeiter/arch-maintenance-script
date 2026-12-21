@@ -1,6 +1,6 @@
 #!/bin/bash
 # archOS / CachyOS System Cleanup and Update Script - ENTERPRISE EDITION
-# Version: 4.3.1
+# Version: 4.3.2
 #
 # Optimizations & Fixes:
 #   - Added command-line argument support
@@ -15,6 +15,9 @@
 #   - Kernel mismatch / reboot detection
 #   - Optional interactive reboot prompt (--interactive)
 #   - Broken shared library scan with timed interactive prompt (--skip-broken-links)
+#
+# v4.3.2 fix (HP BIOS check): platform ID now comes from DMI board_name; catalog is
+# pcbios/<ID>/<ID>.xml and the .bin is SHA256-verified before staging.
 #
 # v4.3.0 (reboot prep rewrite, Alexa check fix, .pacnew check):
 # - The --interactive reboot path no longer runs `docker compose down`. That
@@ -238,7 +241,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 # CONSTANTS & CONFIGURATION
 #######################################
 readonly SCRIPT_NAME="archOS Cleanup"
-readonly SCRIPT_VERSION="4.3.1"
+readonly SCRIPT_VERSION="4.3.2"
 
 readonly DATA_DIR="/var/lib/archos-cleanup"
 readonly SNAPSHOT_DIR="${DATA_DIR}/snapshots"
@@ -1266,27 +1269,9 @@ get_current_bios_version() {
 # Commercial HP systems store it in product_sku (e.g. "96J89AV" -> first 4 hex chars elsewhere,
 # or directly in board product). Falls back to chassis-asset-tag if needed.
 get_hp_platform_id() {
-  local candidate
-
-  # Preferred source: /sys/class/dmi/id/product_sku — on HP commercial this is often
-  # something like "96J89AV#ABA". The platform hex code is a separate value stored in
-  # the chassis asset tag on some models.
-  candidate=$(tr -d '[:space:]' < /sys/class/dmi/id/chassis_asset_tag 2>/dev/null || true)
-  if echo "$candidate" | grep -qiE '^[0-9a-f]{4}$'; then
-    echo "$candidate" | tr '[:upper:]' '[:lower:]'
-    return
-  fi
-
-  # Some HP systems expose it via board_product
-  candidate=$(tr -d '[:space:]' < /sys/class/dmi/id/board_product 2>/dev/null || true)
-  if echo "$candidate" | grep -qiE '^[0-9a-f]{4}$'; then
-    echo "$candidate" | tr '[:upper:]' '[:lower:]'
-    return
-  fi
-
-  # Last resort: read from dmidecode System Information SKU
-  candidate=$(dmidecode -t 1 2>/dev/null | awk -F': ' '/SKU Number/{print $2}' | tr -d '[:space:]')
-  echo "$candidate" | tr '[:upper:]' '[:lower:]'
+  # HP's platform (system board) ID is the DMI board name, e.g. 8B5F. The
+  # product SKU (A19SVUC#ABA) is not it.
+  tr -d '[:space:]' < /sys/class/dmi/id/board_name 2>/dev/null | tr '[:lower:]' '[:upper:]'
 }
 
 # Download HP's imagepal reference catalog for this platform and extract BIOS info.
@@ -1294,102 +1279,43 @@ get_hp_platform_id() {
 fetch_hp_bios_catalog() {
   local platform_id="$1"
   local work_dir="$2"
+  local xml="${work_dir}/bios.xml"
 
-  # HP names their catalog CABs with OS version suffixes; try most likely ones in order
-  local found_cab=false
-  for os_tag in win11 w11 win10; do
-    local url="${HP_FTP_BASE}/caps-softpaq/cmit/imagepal/ref/${platform_id}/${platform_id}_64_${os_tag}.cab"
-    debug "BIOS: Trying catalog URL: $url"
-    if curl -sf --max-time 30 -L "$url" -o "${work_dir}/ref.cab" 2>/dev/null; then
-      found_cab=true
-      debug "BIOS: Found catalog at $url"
-      break
-    fi
-  done
+  curl -sf --max-time 30 -L -A Mozilla/5.0 \
+    "${HP_FTP_BASE}/pcbios/${platform_id}/${platform_id}.xml" -o "$xml" 2>/dev/null || return 0
 
-  $found_cab || { debug "BIOS: No catalog found for platform ${platform_id}"; echo ""; return; }
-
-  # Extract CAB using 7z (already installed)
-  if ! 7z e "${work_dir}/ref.cab" -o"${work_dir}/extracted" -y >/dev/null 2>&1; then
-    warn "BIOS: Failed to extract HP catalog CAB"
-    echo ""
-    return
-  fi
-
-  local xml_file
-  xml_file=$(find "${work_dir}/extracted" -name "*.xml" 2>/dev/null | head -1)
-  if [[ -z "$xml_file" ]]; then
-    warn "BIOS: No XML found in HP catalog"
-    echo ""
-    return
-  fi
-
-  debug "BIOS: Parsing catalog XML: $xml_file"
-
-  # Extract the BIOS softpaq entry. HP's XML uses various tag names across versions
-  # so we match broadly on category=BIOS and pull the nearest version + URL/ID.
-  local bios_section
-  bios_section=$(grep -i -A 20 -B 2 'BIOS' "$xml_file" 2>/dev/null | head -60)
-
-  local bios_version
-  bios_version=$(echo "$bios_section" | grep -oE '[0-9]{2}\.[0-9]{2}\.[0-9]{2}' | sort -V | tail -1)
-
-  # Try to find a direct download URL in the XML first
-  local bios_url
-  bios_url=$(echo "$bios_section" | grep -oE 'https://ftp\.hp\.com/pub/softpaq/[^"<>]+\.exe' | head -1)
-
-  # If no URL in XML, derive it from the softpaq ID
-  if [[ -z "$bios_url" ]]; then
-    local sp_id
-    sp_id=$(echo "$bios_section" | grep -oiE 'sp[0-9]{5,6}' | head -1 | tr '[:upper:]' '[:lower:]')
-    if [[ -n "$sp_id" ]]; then
-      local sp_num="${sp_id#sp}"
-      local range_low=$(( (sp_num / 500) * 500 ))
-      local range_high=$(( range_low + 499 ))
-      bios_url="${HP_FTP_BASE}/softpaq/sp${range_low}-${range_high}/${sp_id}.exe"
-    fi
-  fi
-
-  if [[ -n "$bios_version" && -n "$bios_url" ]]; then
-    echo "${bios_version} ${bios_url}"
-  else
-    debug "BIOS: Could not parse version/URL from catalog (version='${bios_version}' url='${bios_url}')"
-    echo ""
-  fi
+  # Newest release: "VERSION BIN_URL SHA256"
+  local rel ver bin sha
+  rel=$(grep -oE '<Rel [^>]*>' "$xml" | sed 's/^<Rel Ver="//' | sort -V | tail -1) || return 0
+  ver=${rel%%\"*}
+  bin=$(grep -oE 'Bin="[^"]+"' <<< "$rel" | cut -d'"' -f2) || return 0
+  sha=$(grep -oE 'Sha256="[0-9a-fA-F]{64}"' <<< "$rel" | cut -d'"' -f2) || return 0
+  echo "${ver} ${HP_FTP_BASE}/pcbios/${platform_id}/${bin} ${sha,,}"
 }
 
 stage_bios_update() {
-  local softpaq_url="$1"
+  local bin_url="$1"
   local work_dir="$2"
+  local want_sha="$3"
+  local bin_file="${work_dir}/firmware.bin"
 
-  info "BIOS: Downloading SoftPaq: $(basename "$softpaq_url")..."
-  local exe_file="${work_dir}/bios_softpaq.exe"
-  if ! curl -L --max-time 300 --progress-bar "$softpaq_url" -o "$exe_file" 2>/dev/null; then
-    warn "BIOS: Download failed (URL: $softpaq_url)"
+  info "BIOS: Downloading $(basename "$bin_url")..."
+  if ! curl -sfL --max-time 300 -A Mozilla/5.0 "$bin_url" -o "$bin_file"; then
+    warn "BIOS: Download failed (URL: $bin_url)"
     return 1
   fi
 
-  info "BIOS: Extracting SoftPaq..."
-  local extract_dir="${work_dir}/extracted_sp"
-  if ! 7z x "$exe_file" -o"$extract_dir" -y >/dev/null 2>&1; then
-    warn "BIOS: SoftPaq extraction failed"
-    return 1
-  fi
-
-  local bin_file
-  bin_file=$(find "$extract_dir" -name "*.bin" | head -1)
-  if [[ -z "$bin_file" ]]; then
-    warn "BIOS: No .bin file found in SoftPaq"
+  if ! echo "${want_sha}  ${bin_file}" | sha256sum -c --status; then
+    warn "BIOS: SHA256 mismatch — not staging"
     return 1
   fi
 
   info "BIOS: Staging firmware to ${HP_DEVFW_PATH}/firmware.bin..."
-  if ! mkdir -p "$HP_DEVFW_PATH"; then
-    warn "BIOS: Cannot create ${HP_DEVFW_PATH} (ESP not mounted?)"
+  if ! mkdir -p "$HP_DEVFW_PATH" || ! cp "$bin_file" "${HP_DEVFW_PATH}/firmware.bin"; then
+    warn "BIOS: Cannot write to ${HP_DEVFW_PATH} (ESP not mounted or full?)"
     return 1
   fi
 
-  cp "$bin_file" "${HP_DEVFW_PATH}/firmware.bin"
   BIOS_UPDATE_STAGED=true
   STATS[bios_staged]=1
   info "BIOS: Update staged. On next boot: F10 → Update System BIOS to apply."
@@ -1830,9 +1756,10 @@ check_bios_update() {
     return
   fi
 
-  local latest_ver softpaq_url
+  local latest_ver bin_url bin_sha
   latest_ver=$(echo "$catalog_info" | awk '{print $1}')
-  softpaq_url=$(echo "$catalog_info" | awk '{print $2}')
+  bin_url=$(echo "$catalog_info" | awk '{print $2}')
+  bin_sha=$(echo "$catalog_info" | awk '{print $3}')
 
   info "BIOS: Latest available: ${latest_ver}"
 
@@ -1844,11 +1771,11 @@ check_bios_update() {
   info "BIOS: Update available: ${current_ver} → ${latest_ver}"
 
   if $DRY_RUN; then
-    info "[DRY RUN] Would download and stage BIOS update from ${softpaq_url}"
+    info "[DRY RUN] Would download and stage BIOS update from ${bin_url}"
     return
   fi
 
-  stage_bios_update "$softpaq_url" "$work_dir" \
+  stage_bios_update "$bin_url" "$work_dir" "$bin_sha" \
     || warn "BIOS: Staging failed — update manually from HP support site"
 }
 

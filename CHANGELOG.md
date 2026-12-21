@@ -4,6 +4,14 @@ All notable changes to cachyos-maintenance.sh are documented here.
 
 ---
 
+## [4.3.2] — HP BIOS check fix
+
+### Fixed
+- The platform ID now comes from the DMI board name (`8B5F`). The old code fell back
+  to the product SKU, so the check was always skipped on this laptop.
+- The catalog is now `pcbios/<ID>/<ID>.xml`, and the `.bin` is checked against HP's
+  SHA256 before staging.
+
 ## [4.3.1] — install the restore unit on any --interactive run
 
 ### Changed
