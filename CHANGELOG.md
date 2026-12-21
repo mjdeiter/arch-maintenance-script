@@ -4,6 +4,19 @@ All notable changes to cachyos-maintenance.sh are documented here.
 
 ---
 
+## [4.3.3] — HP setup opens by itself for a staged BIOS
+
+### Added
+- `--interactive` reboot: when a BIOS update is staged, the script can ask the
+  firmware to open HP setup on that reboot (`bootctl reboot-to-firmware`), so
+  nobody has to catch F10. It prints which menu items to choose before shutting down.
+- `--bios-setup`: open HP setup without asking, for scripted runs while someone is
+  at the laptop.
+
+### Notes
+- HP setup waits for someone at the keyboard. A piped `yes` alone therefore reboots
+  normally and leaves the BIOS staged, so a remote reboot can't get stuck in setup.
+
 ## [4.3.2] — HP BIOS check fix
 
 ### Fixed

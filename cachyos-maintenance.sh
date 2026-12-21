@@ -1,6 +1,6 @@
 #!/bin/bash
 # archOS / CachyOS System Cleanup and Update Script - ENTERPRISE EDITION
-# Version: 4.3.2
+# Version: 4.3.3
 #
 # Optimizations & Fixes:
 #   - Added command-line argument support
@@ -15,6 +15,14 @@
 #   - Kernel mismatch / reboot detection
 #   - Optional interactive reboot prompt (--interactive)
 #   - Broken shared library scan with timed interactive prompt (--skip-broken-links)
+#
+# v4.3.3 (HP setup opens by itself for a staged BIOS):
+# - A staged BIOS only installs from HP's setup screen, and Fast Boot leaves almost
+#   no time to catch F10. The --interactive reboot can now ask the firmware to open
+#   setup on its own (request_firmware_setup, via `bootctl reboot-to-firmware`).
+# - HP setup waits for someone at the keyboard, so it takes an answer typed at a
+#   terminal or the new --bios-setup option. A piped "yes" alone reboots normally,
+#   so a remote reboot can't leave the server sitting in setup (want_bios_setup).
 #
 # v4.3.2 fix (HP BIOS check): platform ID now comes from DMI board_name; catalog is
 # pcbios/<ID>/<ID>.xml and the .bin is SHA256-verified before staging.
@@ -241,7 +249,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 # CONSTANTS & CONFIGURATION
 #######################################
 readonly SCRIPT_NAME="archOS Cleanup"
-readonly SCRIPT_VERSION="4.3.2"
+readonly SCRIPT_VERSION="4.3.3"
 
 readonly DATA_DIR="/var/lib/archos-cleanup"
 readonly SNAPSHOT_DIR="${DATA_DIR}/snapshots"
@@ -275,6 +283,7 @@ LOG_LEVEL="INFO"
 DRY_RUN=false
 SKIP_UPDATE=false
 SKIP_BIOS_CHECK=false
+BIOS_SETUP=false  # --bios-setup: open HP setup on the reboot to install a staged BIOS, without asking
 SKIP_BROKEN_LINKS=false
 ALLOW_PLASMA_SKEW=false  # --allow-plasma-skew: don't hold back Plasma pkgs ahead of the SonicDE base
 IGNORE_PKGS=()  # packages to pass to pacman --ignore
@@ -322,6 +331,8 @@ OPTIONS:
   -i, --interactive       Enable interactive mode (reboot prompt + container/VM shutdown)
   -l, --log-file <path>   Also write log output to a file
       --skip-bios-check   Skip HP BIOS update check
+      --bios-setup        With --interactive: open HP setup on the reboot to install a
+                          staged BIOS, without asking. Only use it at the laptop.
       --skip-broken-links Skip broken shared library scan (also skips the prompt)
       --allow-plasma-skew Don't hold back Plasma pkgs newer than the SonicDE base
   -I, --ignore-pkg PKG    Skip a package during update (repeatable; comma-sep ok)
@@ -340,6 +351,8 @@ EXAMPLES:
 NOTE: Must be run as root (sudo).
       --interactive enables the reboot prompt plus the container/VM shutdown before it.
       Without it, reboot recommendations are logged but no action is taken.
+      If a BIOS update is staged, it also asks whether to open HP setup on that reboot.
+      Setup waits for someone at the keyboard, so say no when rebooting remotely.
 EOF
   exit 0
 }
@@ -375,6 +388,9 @@ parse_args() {
         ;;
       --skip-bios-check)
         SKIP_BIOS_CHECK=true
+        ;;
+      --bios-setup)
+        BIOS_SETUP=true
         ;;
       --skip-broken-links)
         SKIP_BROKEN_LINKS=true
@@ -1002,14 +1018,44 @@ check_reboot_needed() {
   echo "$reboot_needed"
 }
 
+# Should this reboot stop in HP's setup screen to install the staged BIOS?
+# Setup waits for someone at the keyboard. If a remote reboot landed there by accident, the
+# server and everything on it would stay down until somebody walked over. So a piped "yes"
+# is not enough: it takes an answer typed at a terminal, or the --bios-setup option.
+want_bios_setup() {
+  if $BIOS_SETUP; then
+    return 0
+  fi
+  # -t 0 is true only when a real terminal is attached, meaning a person is there to answer
+  if [[ ! -t 0 ]]; then
+    info "BIOS stays staged — not opening HP setup, because nobody is at a terminal to confirm (use --bios-setup)"
+    return 1
+  fi
+  local answer=""
+  read -rp "Open HP setup on this reboot to install the BIOS? Only say yes if you're at the laptop. (y/N): " answer || answer=""
+  [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+# Ask the firmware to open its setup screen on the next start, so nobody has to catch F10.
+# The request clears itself after one start. Returns 1 if the firmware didn't accept it.
+request_firmware_setup() {
+  if $DRY_RUN; then
+    info "[DRY RUN] Would ask the firmware to open HP setup"
+    return 0
+  fi
+  bootctl reboot-to-firmware true >/dev/null 2>&1 || return 1
+  # Read it back: bootctl prints "active" only when the request is really set
+  [[ "$(bootctl reboot-to-firmware 2>/dev/null)" == "active" ]]
+}
+
 handle_reboot() {
-  local reboot_needed
+  local reboot_needed open_setup=false
   reboot_needed=$(check_reboot_needed)
 
   # Also flag reboot if a BIOS update was staged
   if $BIOS_UPDATE_STAGED; then
     reboot_needed=1
-    warn "HP BIOS update staged — reboot required, then F10 → Update System BIOS"
+    warn "HP BIOS update staged — it installs from HP setup during a reboot"
   fi
 
   if [[ "$reboot_needed" -eq 1 ]]; then
@@ -1019,7 +1065,20 @@ handle_reboot() {
       choice=""
       read -rp "Reboot now? (containers and VMs are shut down first; containers restart after boot) (y/N): " choice || choice=""
       if [[ "$choice" =~ ^[Yy]$ ]]; then
+        if $BIOS_UPDATE_STAGED && want_bios_setup; then
+          open_setup=true
+          # Shown now because the screen is dark by the time setup opens
+          info "In HP setup, choose: Update System BIOS → Update System and Supported Device Firmware Using Local Media"
+        fi
         shutdown_for_reboot || { warn "Reboot aborted — the pre-reboot shutdown could not be prepared"; return; }
+        # Done last, so an aborted shutdown can't send some later, unrelated reboot into setup
+        if $open_setup; then
+          if request_firmware_setup; then
+            info "HP setup will open by itself on this reboot"
+          else
+            warn "The firmware didn't accept the request to open setup — tap F10 as the laptop starts"
+          fi
+        fi
         info "Rebooting system..."
         $DRY_RUN && { info "[DRY RUN] Would reboot now"; return; }
         sync
@@ -1318,7 +1377,7 @@ stage_bios_update() {
 
   BIOS_UPDATE_STAGED=true
   STATS[bios_staged]=1
-  info "BIOS: Update staged. On next boot: F10 → Update System BIOS to apply."
+  info "BIOS: Update staged. To install it, reboot with --interactive while at the laptop — HP setup opens by itself"
   return 0
 }
 

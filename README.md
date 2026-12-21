@@ -11,7 +11,7 @@ A comprehensive system maintenance script for CachyOS (Arch-based) systems. Hand
 - **Python/pip compatibility check** — catches a system Python version bump silently breaking `--user`-installed packages with compiled C extensions before they crash-loop a service
 - **Crash-loop / port-conflict detection** — flags services with high restart counts, tails the last journalctl error line for each so no manual log dig is needed
 - **Reboot prep (`--interactive`)** — stops containers (apps first, databases second) and shuts down libvirt VMs gracefully before rebooting; `archos-restore-containers.service` starts the saved containers again after boot
-- **HP BIOS staging** — automatic detection and staging of BIOS updates via HP FTP catalog
+- **HP BIOS staging** — finds and stages BIOS updates from HP's catalog (SHA256-checked); an `--interactive` reboot can then open HP setup by itself to install them
 - **Remote Home Assistant check** — verifies a custom-component patch on the HA host is still applied, reapplies it if a HACS update overwrote it; tells "HA unreachable" apart from "patch script missing"
 - **`.pacnew` / `.pacsave` check** — lists unmerged config files under `/etc`
 - **Log management** — auto-log every run, configurable retention, log rotation
@@ -43,6 +43,7 @@ sudo ./cachyos-maintenance.sh -i -l /var/log/maintenance.log
 | `-d`, `--dry-run` | Preview mode — no changes made, no root required |
 | `-v`, `--verbose` | Enable debug logging |
 | `-i`, `--interactive` | Reboot prompt; on yes, shuts down containers and VMs first |
+| `--bios-setup` | With `--interactive`: open HP setup on the reboot to install a staged BIOS, without asking. Only use it at the laptop |
 | `-I PKG`, `--ignore-pkg PKG` | Skip a package during update (repeatable, comma-separated ok) |
 | `--restore-containers` | Start the containers recorded before the last interactive reboot (run at boot by the restore unit) |
 | `-l FILE`, `--log-file FILE` | Also log to a custom file path |
